@@ -1,0 +1,2 @@
+## Pages
+- [Franko - Assistente Vocale AI](/): Franko è il tuo assistente vocale AI con tecnologia OpenAI Realtime per conversazioni naturali a bassa latenza.
