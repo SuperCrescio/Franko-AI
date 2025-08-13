@@ -1,171 +1,176 @@
 // src/lib/apiClient.js
 //
-// Client per le Edge Functions Supabase di Franko.
-// Richiede VITE_SUPABASE_URL configurata (es. https://<project>.supabase.co)
+// Client centralizzato per chiamare le Edge Functions Supabase di Franko.
+// Tutte le chiavi restano lato server; dal client usiamo solo supabase.functions.invoke.
+//
+// Dipendenze: '@/lib/customSupabaseClient' deve esportare { supabase }
 
-const ENV_URL =
-  (typeof import.meta !== "undefined" && import.meta.env && import.meta.env.VITE_SUPABASE_URL) ||
-  (typeof window !== "undefined" && window.__SUPABASE_URL__) ||
-  "";
+import { supabase } from '@/lib/customSupabaseClient';
 
-if (!ENV_URL) {
-  // Non blocchiamo l'app, ma avvisiamo: gli endpoint verranno falliti.
-  // Imposta VITE_SUPABASE_URL nel tuo .env (client) o window.__SUPABASE_URL__ a runtime.
-  console.warn("[apiClient] VITE_SUPABASE_URL mancante.");
+/* -------------------------------------------------------------------------- */
+/* Utils comuni                                                                */
+/* -------------------------------------------------------------------------- */
+
+function normError(prefix, err) {
+  const msg =
+    (err && err.message) ||
+    (typeof err === 'string' ? err : '') ||
+    'Errore sconosciuto';
+  return new Error(`${prefix}: ${msg}`);
 }
 
-const EDGE_BASE = (ENV_URL || "").replace(/\/+$/, "") + "/functions/v1";
-
-async function http(path, { method = "GET", body, headers = {} } = {}) {
-  const url = `${EDGE_BASE}${path}`;
-  const init = {
-    method,
-    headers: {
-      "Content-Type": "application/json",
-      ...headers,
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  };
-  const res = await fetch(url, init);
-  const text = await res.text();
-  let data = null;
+async function invokeEdgeFunction(functionName, body) {
   try {
-    data = text ? JSON.parse(text) : null;
-  } catch {
-    // se non è JSON, restituiamo il testo grezzo
-    data = text;
+    const { data, error } = await supabase.functions.invoke(functionName, { body });
+    if (error) throw normError(`Edge '${functionName}'`, error);
+
+    // Alcune edge restituiscono { error: "..."} in data
+    if (data && typeof data === 'object' && 'error' in data && data.error) {
+      throw normError(`Edge '${functionName}'`, { message: data.error });
+    }
+    return data;
+  } catch (e) {
+    // Rilanciamo un Error pulito per il livello superiore/UX
+    throw normError(`Chiamata a '${functionName}' fallita`, e);
   }
-  if (!res.ok) {
-    const msg =
-      (data && data.error) ||
-      (typeof data === "string" ? data : "") ||
-      `HTTP ${res.status}`;
-    throw new Error(msg);
-  }
-  return data;
 }
 
-/* ===========================
- * Franko Computer Use
- * =========================== */
+/* -------------------------------------------------------------------------- */
+/* WEB SEARCH (NUOVO)                                                          */
+/* -------------------------------------------------------------------------- */
 
 /**
- * Avvia una run "computer use".
- * @param {string} task - es: "Cerca batterie AA su Amazon e mettile nel carrello"
- * @param {object} context - opzionale, info aggiuntive
- * @returns {Promise<{run_id: string, stream_url: string}>}
+ * Esegue una ricerca web tramite la Edge `web-search`.
+ * @param {string} q - query testuale utente
+ * @param {string=} cursor - cursore per "Mostra altri risultati"
+ * @returns {Promise<{ query: string, overview: string, results: Array, next_cursor?: string|null }>}
+ */
+export async function searchWeb(q, cursor) {
+  if (!q || typeof q !== 'string') {
+    throw new Error("Il parametro 'q' (query) è obbligatorio");
+  }
+
+  const payload = { endpoint: 'search', q, cursor: cursor ?? null };
+  const data = await invokeEdgeFunction('web-search', payload);
+
+  // Validazione minima per evitare rotture UI
+  const out = {
+    query: typeof data?.query === 'string' ? data.query : q,
+    overview: typeof data?.overview === 'string' ? data.overview : '',
+    results: Array.isArray(data?.results) ? data.results : [],
+    next_cursor:
+      data && 'next_cursor' in data
+        ? data.next_cursor ?? null
+        : null,
+  };
+
+  // Normalizza singole card (campi facoltativi ignorati se mancanti)
+  out.results = out.results
+    .filter(r => r && typeof r === 'object')
+    .map(r => ({
+      title: String(r.title ?? ''),
+      url: String(r.url ?? ''),
+      snippet: String(r.snippet ?? ''),
+      site: r.site ? String(r.site) : undefined,
+      date: r.date ? String(r.date) : undefined,
+      phone: r.phone ? String(r.phone) : undefined,
+      map_url: r.map_url ? String(r.map_url) : undefined,
+      price: r.price ? String(r.price) : undefined,
+      rating: typeof r.rating === 'number' ? r.rating : undefined,
+      favicon: r.favicon ? String(r.favicon) : undefined,
+    }))
+    .filter(r => r.title && r.url && r.snippet); // campi minimi
+
+  return out;
+}
+
+/**
+ * Riassume una singola pagina web (titolo + sommario).
+ * @param {string} url - URL pubblico
+ * @returns {Promise<{ title: string, url: string, image?: string, summary: string }>}
+ */
+export async function webDetail(url) {
+  if (!url || typeof url !== 'string') {
+    throw new Error("Il parametro 'url' è obbligatorio");
+  }
+  const data = await invokeEdgeFunction('web-search', {
+    endpoint: 'detail',
+    url,
+  });
+
+  return {
+    title: typeof data?.title === 'string' ? data.title : (new URL(url).hostname),
+    url,
+    image: typeof data?.image === 'string' ? data.image : undefined,
+    summary: typeof data?.summary === 'string' ? data.summary : '',
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* (Facoltativo) Funzioni legacy — lasciate per compatibilità progetto         */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Avvia una (eventuale) run "computer use".
+ * Mantenuta per compatibilità con codice esistente: se non usata, si può rimuovere.
  */
 export async function startComputerRun(task, context = {}) {
-  if (!task || typeof task !== "string") {
-    throw new Error("Parametro 'task' mancante o non valido");
-  }
-  return http("/franko-computer/start", {
-    method: "POST",
-    body: { task, context },
+  if (!task || typeof task !== 'string') throw new Error('Parametro "task" mancante');
+  return invokeEdgeFunction('franko-computer', {
+    endpoint: 'start',
+    task,
+    context,
   });
 }
 
 /**
- * Invia input alla run (conferma yes/no, OTP, testo libero).
- * @param {string} runId
- * @param {{ confirm?: "yes"|"no", code?: string, text?: string }} payload
- * @returns {Promise<{ok: boolean, stream_url?: string}>}
+ * Invia input a una run "computer use" (conferme, OTP, testo libero).
  */
 export async function sendRunInput(runId, payload) {
-  if (!runId) throw new Error("runId mancante");
-  if (!payload || typeof payload !== "object") throw new Error("payload mancante");
-  return http("/franko-computer/input", {
-    method: "POST",
-    body: { run_id: runId, ...payload },
+  if (!runId) throw new Error('runId mancante');
+  if (!payload || typeof payload !== 'object') throw new Error('payload mancante');
+  return invokeEdgeFunction('franko-computer', {
+    endpoint: 'input',
+    run_id: runId,
+    ...payload,
   });
 }
 
 /**
- * Annulla una run attiva.
- * @param {string} runId
- * @returns {Promise<{ok: boolean}>}
+ * Annulla run "computer use".
  */
 export async function cancelRun(runId) {
-  if (!runId) throw new Error("runId mancante");
-  return http("/franko-computer/cancel", {
-    method: "POST",
-    body: { run_id: runId },
+  if (!runId) throw new Error('runId mancante');
+  return invokeEdgeFunction('franko-computer', {
+    endpoint: 'cancel',
+    run_id: runId,
   });
 }
 
-/* ===========================
- * Tool extra (Edge Functions)
- * =========================== */
+/* -------------------------------------------------------------------------- */
+/* Tool extra (Edge Functions già nel progetto)                                */
+/* -------------------------------------------------------------------------- */
 
-/**
- * Meteo corrente con descrizione breve in IT.
- * Richiede la Edge Function: supabase/functions/get-weather
- * @param {{ location?: string }} args
- * @returns {Promise<{ weather: string }>}
- */
 export async function getWeather(args = {}) {
-  return http("/get-weather", { method: "POST", body: args });
+  return invokeEdgeFunction('get-weather', args);
 }
 
-/**
- * Ora corrente formattata (IT).
- * Edge: supabase/functions/get-time-date
- * @returns {Promise<{ time: string }>}
- */
 export async function getTime() {
-  return http("/get-time-date", { method: "POST", body: { type: "time" } });
+  return invokeEdgeFunction('get-time-date', { type: 'time' });
 }
 
-/**
- * Data odierna formattata (IT).
- * Edge: supabase/functions/get-time-date
- * @returns {Promise<{ date: string }>}
- */
 export async function getDate() {
-  return http("/get-time-date", { method: "POST", body: { type: "date" } });
+  return invokeEdgeFunction('get-time-date', { type: 'date' });
 }
 
-/**
- * Indirizzo IP pubblico (ed eventuale località).
- * Edge: supabase/functions/get-ip
- * @returns {Promise<{ ip: string, location?: string }>}
- */
 export async function getIp() {
-  return http("/get-ip", { method: "POST" });
+  return invokeEdgeFunction('get-ip', {});
 }
 
-/**
- * Google Calendar - crea evento.
- * Edge: supabase/functions/google-calendar
- * @param {{ title: string, start: string, end?: string, description?: string, timezone?: string, calendarId?: string }} args
- * @returns {Promise<{ success: boolean, eventId?: string, error?: string }>}
- */
 export async function calendarCreateEvent(args) {
-  return http("/google-calendar", {
-    method: "POST",
-    body: { action: "create_event", ...args },
-  });
+  return invokeEdgeFunction('google-calendar', { action: 'create_event', ...args });
 }
 
-/**
- * Google Calendar - lista eventi per data o range.
- * @param {{ date?: string, from?: string, to?: string, calendarId?: string }} args
- * @returns {Promise<{ events: Array<{ id: string, title: string, start: string, end?: string }> }>}
- */
 export async function calendarListEvents(args = {}) {
-  return http("/google-calendar", {
-    method: "POST",
-    body: { action: "list_events", ...args },
-  });
-}
-
-/* ===========================
- * Helper vari
- * =========================== */
-
-/**
- * Restituisce la base URL delle Edge Functions (utile per debug).
- */
-export function getEdgeBase() {
-  return EDGE_BASE;
+  return invokeEdgeFunction('google-calendar', { action: 'list_events', ...args });
 }
